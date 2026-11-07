@@ -167,6 +167,9 @@ const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID || "pNInz6obpgDQGcFmaJgB";
 const OPENAI_WHISPER_MODEL = process.env.OPENAI_WHISPER_MODEL || "whisper-1";
+// placeholder key and point this at the local key relay (127.0.0.1:8431),
+// which adds the real one. Unset = api.openai.com exactly as before.
+const OPENAI_BASE_URL = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
 const ROUTER_MODEL = process.env.TELEGRAM_ROUTER_MODEL || "sonnet";
 const IS_HAIKU_ROUTER = ROUTER_MODEL === "haiku";
 
@@ -811,6 +814,17 @@ process.on("SIGTERM", () => {
 });
 
 const bot = new Bot(TOKEN);
+// tg-send.py already sends disable_web_page_preview; this covers the bots'
+// own replies. A caller that sets link_preview_options itself keeps it.
+bot.api.config.use((prev, method, payload, signal) => {
+  if (
+    (method === "sendMessage" || method === "editMessageText") &&
+    payload && typeof payload === "object" && !("link_preview_options" in payload)
+  ) {
+    (payload as Record<string, unknown>).link_preview_options = { is_disabled: true };
+  }
+  return prev(method, payload, signal);
+});
 let botUsername = "";
 
 // Pending ask_user callbacks — keyed by a unique ID, resolved when the user taps a button.
@@ -1785,6 +1799,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const finalText = parseMode === "MarkdownV2" ? escapeMarkdownV2(text) : text;
         const chunks = chunk(finalText, limit, mode, parseMode);
         const sentIds: number[] = [];
+        // What each sent id actually carried, index-aligned with sentIds.
+        // reply was stored with the FULL text, so one two-part reply read as
+        // the same DM sent twice in the message store.
+        const sentTexts: string[] = [];
 
         // Single file + text that fits Telegram's 1024-char caption limit:
         // send it as ONE message (caption on the file) instead of two. A
@@ -1813,6 +1831,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
                 ...(thread_id != null ? { message_thread_id: thread_id } : {}),
               });
               sentIds.push(sent.message_id);
+              sentTexts.push(chunks[i]);
             }
           }
         } catch (err) {
@@ -1842,27 +1861,35 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         for (const f of files) {
           const ext = extname(f).toLowerCase();
           const input = new InputFile(f);
+          // combineAsCaption promised a caption but never passed one, so a
+          // single file plus short text dropped the text (found 14 Oct 2026).
           const opts = {
             ...(reply_to != null && replyMode !== "off" ? { reply_parameters: { message_id: reply_to } } : {}),
             ...(thread_id != null ? { message_thread_id: thread_id } : {}),
+            ...(combineAsCaption ? { caption: finalText, ...(parseMode ? { parse_mode: parseMode } : {}) } : {}),
           };
           if (PHOTO_EXTS.has(ext)) {
             const sent = await bot.api.sendPhoto(chat_id, input, Object.keys(opts).length > 0 ? opts : undefined);
             sentIds.push(sent.message_id);
+            sentTexts.push(combineAsCaption ? finalText : "");
           } else if (ANIMATION_EXTS.has(ext)) {
             const sent = await bot.api.sendAnimation(chat_id, input, Object.keys(opts).length > 0 ? opts : undefined);
             sentIds.push(sent.message_id);
+            sentTexts.push(combineAsCaption ? finalText : "");
           } else {
             const sent = await bot.api.sendDocument(chat_id, input, Object.keys(opts).length > 0 ? opts : undefined);
             sentIds.push(sent.message_id);
+            sentTexts.push(combineAsCaption ? finalText : "");
           }
         }
 
         // Track bot's own messages for thread context + history.
-        for (const sid of sentIds) {
+        for (let i = 0; i < sentIds.length; i++) {
+          const sid = sentIds[i];
+          const own = sentTexts[i] ?? "";
           trackMessage(chat_id, sid, {
             sender: botUsername ?? "bot",
-            text: text.slice(0, 200),
+            text: own.slice(0, 200),
             ts: Date.now(),
             replyTo: reply_to,
           });
@@ -1870,7 +1897,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
             message_id: sid,
             chat_id,
             username: botUsername ?? "bot",
-            text: text.slice(0, 2000),
+            text: own.slice(0, 2000),
             reply_to_msg_id: reply_to,
             date: Math.floor(Date.now() / 1000),
             is_outgoing: true,
@@ -2365,7 +2392,7 @@ function videoToCollage(srcPath: string, outPath: string, maxFrames = 6): string
 // Returns the transcription text, or undefined if no transcriber is available.
 
 /** Race a promise against a timeout. Returns undefined (not an error) on timeout. */
-const TRANSCRIPTION_TIMEOUT_MS = 30_000; // 30s total budget for the entire transcription chain
+const TRANSCRIPTION_TIMEOUT_MS = 60_000; // 60s total budget for the entire transcription chain (was 30s; long notes need ~30s on Vertex)
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<undefined>((resolve) => {
@@ -2380,17 +2407,44 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | unde
 }
 
 /**
+ * Transcribe via Gemini on Vertex (shared ~/.claude/scripts/vertex-ai.py, GCP credit).
+ */
+function transcribeViaVertex(audioPath: string): Promise<string | undefined> {
+  // Async spawn: a blocking call would stall the whole channel server for up to 20s.
+  return new Promise((resolve) => {
+    let out = "", err = "";
+    const p = spawn("python3", [join(homedir(), ".claude/scripts/vertex-ai.py"), "transcribe", audioPath]);
+    // over ~1.5 min timed out here and went to paid Whisper, or was lost once no key is
+    // set. Measured 13 Oct: a 174s note takes 27s on Vertex, a 100s note 4s.
+    const t = setTimeout(() => { p.kill("SIGKILL"); }, 55_000);
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { err += d; });
+    p.on("error", (e) => { clearTimeout(t); process.stderr.write(`telegram channel: Vertex transcribe failed: ${e}\n`); resolve(undefined); });
+    p.on("close", (code) => {
+      clearTimeout(t);
+      const text = out.trim();
+      if (code === 0 && text) return resolve(text);
+      process.stderr.write(`telegram channel: Vertex transcribe failed (${code}): ${err.slice(0, 200)}\n`);
+      resolve(undefined);
+    });
+  });
+}
+
+/**
  * Transcribe via OpenAI Whisper API.
  */
 async function transcribeViaOpenAI(audioPath: string): Promise<string | undefined> {
-  if (!OPENAI_API_KEY) return undefined;
+  if (!OPENAI_API_KEY) {
+    process.stderr.write("telegram channel: OpenAI Whisper skipped (no OPENAI_API_KEY)\n");
+    return undefined;
+  }
   try {
     const audioData = readFileSync(audioPath);
     const ext = extname(audioPath).slice(1) || "ogg";
     const formData = new FormData();
     formData.append("file", new Blob([audioData]), `voice.${ext}`);
     formData.append("model", OPENAI_WHISPER_MODEL);
-    const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+    const res = await fetch(`${OPENAI_BASE_URL}/audio/transcriptions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${OPENAI_API_KEY}` },
       body: formData,
@@ -2563,6 +2617,10 @@ function hasFfmpeg(): boolean {
  * Uses spawnSync (array args) for local tools to prevent shell injection.
  */
 async function transcribeAudioInner(audioPath: string): Promise<string | undefined> {
+  // Whisper stays as the fallback so a Vertex outage never loses a voice note.
+  const vertexResult = await transcribeViaVertex(audioPath);
+  if (vertexResult) return vertexResult;
+
   // Cloud provider fallback chain (each returns undefined if key not set or on failure)
   const openaiResult = await transcribeViaOpenAI(audioPath);
   if (openaiResult) return openaiResult;
@@ -3709,9 +3767,11 @@ async function handleInbound(
         // segment is fleet-model.py's "[context: 1M]" tag — without allowing
         // it, a 1M-context bot's header read "unknown / unknown" (the owner, /model
         // on orchestrator, 2026-09-14 00:12).
-        const cur = /ACTIVE:\s*(\S+)(?:\s+\[[^\]]*\])?\s+effort:\s*(\S+)/i.exec(out);
-        const curModel = cur?.[1] ?? "";
-        const curEffort = cur?.[2] ?? "";
+        // fleet-model.py 24dda97a changed the line to "ACTIVE (live, ...):
+        // Anthropic serving <model>  effort: <e>", which the old /ACTIVE:\s/
+        // source now, so header and tick cannot disagree; the status line is
+        // the fallback, in either spelling.
+        const cur = /ACTIVE(?:\s*\([^)]*\))?:\s*(?:\S+\s+serving\s+)?(\S+)(?:\s+\[[^\]]*\])?\s+effort:\s*(\S+)/i.exec(out);
         // Buttons are derived from fleet-model.py's own picker roster, in
         // three steps (model -> version -> effort). Never a list typed here.
         const rows = loadPickerRows(project);
@@ -3747,6 +3807,9 @@ async function handleInbound(
       if (pinHours) scriptArgs.push("--pin-hours", pinHours);
       if (TOKEN) scriptArgs.push("--notify-chat", chat_id, "--notify-token", TOKEN);
       await ctx.reply(`Applying ${kind}=${arg} to ${project}${pinHours ? ` (pinned ${pinHours}h)` : ""} — this kills and relaunches the bot's own process, so this session ends here. You'll get a follow-up message in a few seconds once it's back up and verified (or if something went wrong).`, { parse_mode: undefined });
+        const ticked = rows.find((r) => r.current);
+        const curModel = ticked?.model ?? cur?.[1] ?? "";
+        const curEffort = ticked?.effort ?? cur?.[2] ?? "";
       // MUST be detached + fire-and-forget, not spawnSync: fleet-model-apply.sh
       // kills the `claude --name <project>` process that server.ts itself runs
       // under (confirmed via `ps --forest` — server.ts is its grandchild), so
