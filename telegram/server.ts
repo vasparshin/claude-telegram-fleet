@@ -668,12 +668,28 @@ class MessageStore {
     if (!cols.some((c) => c.name === "thread_id")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN thread_id INTEGER");
     }
+    // rows too (tg-send), so "the bot last wrote" hid a person's unanswered DMs
+    // from the restart replay. by_session = 1 marks what the session itself sent
+    // (reply tool here; the Stop-hook mirror via tg-send TG_DM_ANSWER=1).
+    // Rows older than the cutover predate the column and keep the old meaning.
+    // replay tells the session to read it first.
+    if (!cols.some((c) => c.name === "by_session")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN by_session INTEGER");
+    }
+    this.db.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT)");
+    this.db.run("INSERT OR IGNORE INTO store_meta (key, value) VALUES ('by_session_since', ?)",
+      [String(Math.floor(Date.now() / 1000))]);
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages(chat_id, date DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_chat_reply ON messages(chat_id, reply_to_msg_id) WHERE reply_to_msg_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date);
       CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(chat_id, thread_id) WHERE thread_id IS NOT NULL;
     `);
+  }
+
+  bySessionSince(): number {
+    const r = this.db.query("SELECT value FROM store_meta WHERE key = 'by_session_since'").get() as { value: string } | null;
+    return r ? Number(r.value) : Number.MAX_SAFE_INTEGER;
   }
 
   store(msg: {
@@ -689,11 +705,12 @@ class MessageStore {
     date: number;
     is_outgoing?: boolean;
     thread_id?: number;
+    by_session?: boolean;
   }): void {
     this.db.run(
       `INSERT OR REPLACE INTO messages
-       (message_id, chat_id, user_id, username, first_name, text, media_type, caption, reply_to_msg_id, date, is_outgoing, thread_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (message_id, chat_id, user_id, username, first_name, text, media_type, caption, reply_to_msg_id, date, is_outgoing, thread_id, by_session)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         msg.message_id,
         msg.chat_id,
@@ -707,6 +724,7 @@ class MessageStore {
         msg.date,
         msg.is_outgoing ? 1 : 0,
         msg.thread_id ?? null,
+        msg.by_session ? 1 : null,
       ],
     );
     this.insertCount++;
@@ -1902,6 +1920,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
             date: Math.floor(Date.now() / 1000),
             is_outgoing: true,
             thread_id,
+            by_session: true,
           });
         }
 
@@ -4195,8 +4214,12 @@ function replayUnanswered(): void {
       const recent = messageStore.getHistory(chatId, 10);
       if (recent.length === 0) continue;
 
-      // Find the last outbound (bot) message timestamp
-      const lastOutbound = recent.find((m) => m.is_outgoing === 1);
+      // Find the session's last message: a cron report (by_session not set,
+      // after the cutover) is not an answer, so it must not hide earlier DMs.
+      const since = messageStore.bySessionSince();
+      const lastOutbound = recent.find(
+        (m) => m.is_outgoing === 1 && (m.by_session === 1 || (m.date as number) < since),
+      );
       const lastOutboundDate = lastOutbound ? (lastOutbound.date as number) : 0;
 
       // Collect inbound messages newer than last outbound AND within cutoff
@@ -4207,10 +4230,17 @@ function replayUnanswered(): void {
       if (unanswered.length === 0) continue;
 
       // Replay as a single notification
+      const firstDate = Math.min(...unanswered.map((m) => m.date as number));
+      const runReportAfter = recent.some(
+        (m) => m.is_outgoing === 1 && m.by_session === 2 && (m.date as number) >= firstDate,
+      );
       const lines = unanswered
         .reverse() // chronological order
         .map((m) => (m.text as string) ?? "[media]")
-        .join("\n");
+        .join("\n") +
+        (runReportAfter
+          ? `\n[A run's report went out after ${unanswered.length > 1 ? "these messages" : "this message"}. Read it first; if it answered, send nothing.]`
+          : "");
 
       const last = unanswered[unanswered.length - 1];
       process.stderr.write(
