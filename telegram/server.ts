@@ -119,7 +119,8 @@ const ALLOWED_REACTIONS = new Set([
 // channel works in the owner's multi-bot fleet. Authorized by the owner.
 const HISTORY_INJECT_COUNT = Math.max(
   1,
-  Math.min(50, Number(process.env.TELEGRAM_HISTORY_INJECT ?? 20) || 20),
+  // on every turn of every bot; 5 is the default now. get_history and the stored log are untouched.
+  Math.min(50, Number(process.env.TELEGRAM_HISTORY_INJECT ?? 5) || 5),
 );
 const STATE_DIR = process.env.TELEGRAM_STATE_DIR
   ? (process.env.TELEGRAM_STATE_DIR.startsWith("/")
@@ -676,6 +677,10 @@ class MessageStore {
     if (!cols.some((c) => c.name === "by_session")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN by_session INTEGER");
     }
+    // their own user id, so an outsider's words read as theirs to every check that asks
+    if (!cols.some((c) => c.name === "forwarded")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN forwarded INTEGER");
+    }
     this.db.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT)");
     this.db.run("INSERT OR IGNORE INTO store_meta (key, value) VALUES ('by_session_since', ?)",
       [String(Math.floor(Date.now() / 1000))]);
@@ -706,11 +711,12 @@ class MessageStore {
     is_outgoing?: boolean;
     thread_id?: number;
     by_session?: boolean;
+    forwarded?: boolean;
   }): void {
     this.db.run(
       `INSERT OR REPLACE INTO messages
-       (message_id, chat_id, user_id, username, first_name, text, media_type, caption, reply_to_msg_id, date, is_outgoing, thread_id, by_session)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (message_id, chat_id, user_id, username, first_name, text, media_type, caption, reply_to_msg_id, date, is_outgoing, thread_id, by_session, forwarded)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         msg.message_id,
         msg.chat_id,
@@ -725,6 +731,7 @@ class MessageStore {
         msg.is_outgoing ? 1 : 0,
         msg.thread_id ?? null,
         msg.by_session ? 1 : null,
+        msg.forwarded ? 1 : null,
       ],
     );
     this.insertCount++;
@@ -2827,6 +2834,8 @@ bot.on("message", async (ctx, next) => {
       date: msg.date,
       is_outgoing: false,
       thread_id: (msg as any).message_thread_id ?? undefined,
+      forwarded: !!((msg as any).forward_origin || (msg as any).forward_from || (msg as any).forward_from_chat
+        || (msg as any).forward_sender_name || (msg as any).is_automatic_forward),
     });
   }
   await next();
